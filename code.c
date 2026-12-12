@@ -2,13 +2,16 @@
 #include <LiquidCrystal_I2C.h>
 #include <Keypad.h>
 
-// ESP32 Hardware Serial setup
-#define SIM800L_RX 16
-#define SIM800L_TX 17
-HardwareSerial sim800l(2);
 
-#define relay 19
-#define buzzer 18
+const char* PHONE_NUMBER = "+9188305848xx";  // Replace with your 10-digit mobile number
+
+const bool RELAY_ACTIVE_LOW = true;
+
+
+#define sim800l Serial
+
+#define RELAY_PIN  14   // Orange wire -> Relay IN
+#define BUZZER_PIN 27   // Purple wire -> Buzzer (+)
 
 const byte ROWS = 4;
 const byte COLS = 4;
@@ -20,17 +23,33 @@ char hexaKeys[ROWS][COLS] = {
   { '*', '0', '#', 'D' }
 };
 
-byte rowPins[ROWS] = {26, 25, 33, 32};
-byte colPins[COLS] = {13, 12, 14, 27};
+// Keypad pins (Left to Right on ribbon cable: R1..R4, C1..C4)
+byte rowPins[ROWS] = { 19, 18, 5, 17 };  // D19, D18, D5, TX2 (GPIO 17)
+byte colPins[COLS] = { 16, 4, 2, 15 };   // RX2 (GPIO 16), D4, D2, D15
 
 Keypad customKeypad = Keypad(makeKeymap(hexaKeys), rowPins, colPins, ROWS, COLS);
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+LiquidCrystal_I2C lcd(0x27, 16, 2);      
 
-int otp;
-String otpstring = "";
+String otpString = "";
 
-// Helper function to clear and print cleanly
-void updateLCD(String line1, String line2) {
+// ==========================================
+// HELPER FUNCTIONS
+// ==========================================
+void setRelay(bool unlock) {
+  if (RELAY_ACTIVE_LOW) {
+    digitalWrite(RELAY_PIN, unlock ? LOW : HIGH);
+  } else {
+    digitalWrite(RELAY_PIN, unlock ? HIGH : LOW);
+  }
+}
+
+void beep(int durationMs) {
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(durationMs);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+void updateLCD(const String& line1, const String& line2) {
   lcd.clear();
   lcd.setCursor(0, 0);
   lcd.print(line1);
@@ -38,113 +57,142 @@ void updateLCD(String line1, String line2) {
   lcd.print(line2);
 }
 
-void SendSMS() {
-  Serial.println("Sending SMS...");
-  sim800l.print("AT+CMGF=1\r");
-  delay(200);
-  sim800l.print("AT+CSMP=17,167,0,0\r");
+void clearGsmBuffer() {
+  while (sim800l.available()) {
+    sim800l.read();
+  }
+}
+
+// ==========================================
+// GSM SMS FUNCTIONS (UART0: TX0 / RX0)
+// ==========================================
+void sendSMSMessage(const String& message) {
+  clearGsmBuffer();
+  sim800l.print("AT+CMGF=1\r\n");
+  delay(300);
+  sim800l.print("AT+CMGS=\"");
+  sim800l.print(PHONE_NUMBER);
+  sim800l.print("\"\r\n");
   delay(500);
-  sim800l.print("AT+CMGS=\"+9188305848xx\"\r");
-  delay(500);
-  sim800l.print("Your OTP is " + otpstring + ". Type OTP and unlock the door.");
-  delay(500);
-  sim800l.write(26); // Ctrl+Z
-  delay(1000);
-  Serial.println("Text Sent.");
+  sim800l.print(message);
+  delay(300);
+  sim800l.write(26);  
+  delay(3000);
+  clearGsmBuffer();
+}
+
+void SendOTP_SMS() {
+  String msg = "Your OTP is " + otpString + ". Type OTP and unlock the door.";
+  sendSMSMessage(msg);
 }
 
 void SendWrongOTP_SMS() {
-  Serial.println("Sending Wrong OTP SMS...");
-  sim800l.print("AT+CMGF=1\r");
-  delay(200);
-  sim800l.print("AT+CMGS=\"+9188305848xx\"\r");
-  delay(500);
-  sim800l.print("ALERT! Someone entered a wrong OTP for your door lock.");
-  delay(500);
-  sim800l.write(26); 
-  delay(1000);
+  sendSMSMessage("ALERT! Someone entered a wrong OTP for your door lock.");
 }
 
-void getotp() {
-  String y = "";
-  updateLCD("Enter OTP:", ""); 
-  
-  while (y.length() < 4) {
-    char customKey = customKeypad.getKey();
-    if (customKey) {
-      y = y + customKey;
-      lcd.setCursor(y.length() - 1, 1); // Print characters side by side
-      lcd.print(customKey);
+
+void getOTP() {
+  String entered = "";
+  updateLCD("Enter OTP:", "* to Clear");
+
+  bool firstKey = true;
+  while (entered.length() < 4) {
+    char key = customKeypad.getKey();
+    if (key) {
+      beep(60);
+
+      if (key == '*') {
+        entered = "";
+        updateLCD("Enter OTP:", "");
+        firstKey = false;
+        continue;
+      }
+
+      if (key >= '0' && key <= '9') {
+        if (firstKey) {
+          lcd.setCursor(0, 1);
+          lcd.print("                ");  // Clear hint text on first digit
+          firstKey = false;
+        }
+        entered += key;
+        lcd.setCursor(entered.length() - 1, 1);
+        lcd.print(key);
+      }
     }
-    yield(); // Prevent ESP32 WDT reset
+    yield();  // Prevent ESP32 watchdog reset
   }
-  
-  Serial.print("Entered OTP: ");
-  Serial.println(y);
-  
-  if (otpstring == y) {
+
+  delay(400);
+
+  if (otpString == entered) {
     updateLCD("Access Granted", "Door Opening...");
-    digitalWrite(relay, HIGH);
+    beep(150);
+    setRelay(true);
     delay(5000);
-    digitalWrite(relay, LOW);
+    setRelay(false);
   } else {
     updateLCD("Access Failed", "Try Again !!!");
     for (int i = 0; i < 3; i++) {
-      digitalWrite(buzzer, HIGH);
-      delay(300);
-      digitalWrite(buzzer, LOW);
+      beep(300);
       delay(300);
     }
     SendWrongOTP_SMS();
   }
-  delay(2000);
+
+  delay(1500);
   lcd.clear();
 }
 
+// ==========================================
+// SETUP & MAIN LOOP
+// ==========================================
 void setup() {
-  Serial.begin(115200);
-  sim800l.begin(9600, SERIAL_8N1, SIM800L_RX, SIM800L_TX); // Increased baud rate slightly for stability
-  
-  Wire.begin(); // Explicitly start I2C
+  // Initialize UART0 (RX0=GPIO 3, TX0=GPIO 1) for SIM800L
+  sim800l.begin(9600, SERIAL_8N1, 3, 1);
+
+  Wire.begin(21, 22);
   lcd.init();
   lcd.backlight();
   lcd.clear();
-  
-  pinMode(relay, OUTPUT);
-  pinMode(buzzer, OUTPUT);
-  digitalWrite(relay, LOW);
-  digitalWrite(buzzer, LOW);
-  
-  updateLCD("System Ready", "Press D for OTP");
-  
+
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  setRelay(false);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  updateLCD("System Ready", "Init GSM...");
+  delay(2500);
+
   sim800l.println("AT");
-  delay(1000);
+  delay(500);
+  sim800l.println("AT+CMGF=1");
+  delay(500);
+  clearGsmBuffer();
+
+  updateLCD("System Ready", "Press D for OTP");
+  delay(1500);
 }
 
 void loop() {
-  // Static display without constant refreshing to prevent flickering/corruption
-  static bool waiting = true;
-  if(waiting){
-    lcd.setCursor(0, 0);
-    lcd.print("   OTP Based    ");
-    lcd.setCursor(0, 1);
-    lcd.print("   Door Lock    ");
-    waiting = false;
+  static bool showHome = true;
+  if (showHome) {
+    updateLCD("   OTP Based    ", "   Door Lock    ");
+    showHome = false;
   }
 
   char customKey = customKeypad.getKey();
   if (customKey == 'D') {
-    otp = random(2000, 9999);
-    otpstring = String(otp);
-    
+    beep(100);
+    int otp = 1000 + (esp_random() % 9000);
+    otpString = String(otp);
+
+    updateLCD("Sending OTP to", "Your Mobile...");
+    SendOTP_SMS();
+
     updateLCD(" OTP Sent to", " Your Mobile");
-    
-    Serial.print("Generated OTP: ");
-    Serial.println(otpstring);
-    
-    SendSMS();
     delay(1000);
-    getotp();
-    waiting = true; // Refresh home screen after process
+
+    getOTP();
+    showHome = true;
   }
 }
